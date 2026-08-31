@@ -15,6 +15,26 @@ BUZZ_ADMIN_WEB_DIR=/srv/buzz/admin-web
 
 Plus one of the authentication modes below.
 
+## Community provisioning hostname policy
+
+Hosted operators can constrain the deployment-global community create and
+availability endpoints to their wildcard DNS zone:
+
+```text
+BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX=communities.example.com
+BUZZ_COMMUNITY_PROVISIONING_RESERVED_SLUGS=admin,api,assets,hub,status,www
+```
+
+With this opt-in policy, only an exact one-label child such as
+`acme.communities.example.com` is provisionable. The relay rejects the suffix
+apex, hosts outside the suffix, deeper names such as
+`team.acme.communities.example.com`, IP literals, authorities with ports, and
+reserved labels before checking availability or mutating the database. The
+suffix is a canonical lowercase DNS name without a leading dot. Reserved entries
+are comma-separated single DNS labels; configuring them without a suffix is a
+startup error. Leaving both settings unset preserves the generic self-hosted
+behavior for existing deployments.
+
 ## Authentication
 
 The admin API requires explicit authentication configuration. Setting only

@@ -33,6 +33,7 @@ use tracing::{info, warn};
 use buzz_core::tenant::{normalize_host, TenantContext};
 use url::{Host, Url};
 
+use crate::config::CommunityProvisioningPolicy;
 use crate::state::AppState;
 
 /// Maximum accepted authority length. Matches `communities.host VARCHAR(255)`.
@@ -201,6 +202,61 @@ pub(crate) fn normalize_candidate_host(host: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
+/// Enforce the optional deployment hostname boundary for provisioning.
+///
+/// `supplied_authority` is retained separately from `normalized_host` so an
+/// explicit default port cannot disappear during normalization and bypass the
+/// no-port rule used by managed wildcard-DNS deployments.
+pub(crate) fn validate_provisioning_host_policy(
+    policy: Option<&CommunityProvisioningPolicy>,
+    supplied_authority: &str,
+    normalized_host: &str,
+) -> Result<(), String> {
+    let Some(policy) = policy else {
+        return Ok(());
+    };
+
+    let authority = supplied_authority
+        .parse::<axum::http::uri::Authority>()
+        .map_err(|_| "host is not a valid authority".to_string())?;
+    if authority.port().is_some() {
+        return Err("community provisioning host must not include a port".to_string());
+    }
+
+    let parsed = Url::parse(&format!("http://{normalized_host}/"))
+        .map_err(|_| "host is not a valid authority".to_string())?;
+    let domain = match parsed.host() {
+        Some(Host::Domain(domain)) => domain,
+        Some(Host::Ipv4(_)) | Some(Host::Ipv6(_)) => {
+            return Err("community provisioning host must be a DNS name".to_string());
+        }
+        None => return Err("host is not a valid authority".to_string()),
+    };
+
+    let child_suffix = format!(".{}", policy.host_suffix);
+    let slug = domain.strip_suffix(&child_suffix).ok_or_else(|| {
+        format!(
+            "community provisioning host must be exactly one DNS label below {}",
+            policy.host_suffix
+        )
+    })?;
+    if slug.is_empty() || slug.contains('.') {
+        return Err(format!(
+            "community provisioning host must be exactly one DNS label below {}",
+            policy.host_suffix
+        ));
+    }
+    if policy
+        .reserved_slugs
+        .iter()
+        .any(|reserved| reserved == slug)
+    {
+        return Err("community provisioning hostname is reserved".to_string());
+    }
+
+    Ok(())
+}
+
 /// Publish the event-backed membership view after owner persistence.
 ///
 /// Provisioning is already committed when this runs. Publication therefore
@@ -266,6 +322,11 @@ pub async fn provision_community(
     }
 
     validate_host(&request.host)?;
+    validate_provisioning_host_policy(
+        state.config.community_provisioning_policy.as_ref(),
+        &request.host,
+        &request.host,
+    )?;
 
     let initial_owner = request
         .initial_owner_pubkey
@@ -354,6 +415,13 @@ pub async fn provision_community(
 mod tests {
     use super::*;
 
+    fn managed_policy() -> CommunityProvisioningPolicy {
+        CommunityProvisioningPolicy {
+            host_suffix: "communities.example".to_string(),
+            reserved_slugs: vec!["admin".to_string(), "status".to_string()],
+        }
+    }
+
     #[test]
     fn host_valid_bare_domain() {
         assert!(validate_host("acme.communities.buzz.xyz").is_ok());
@@ -441,5 +509,48 @@ mod tests {
         assert!(normalize_candidate_host("https://acme.example").is_err());
         assert!(normalize_candidate_host("acme.example/path").is_err());
         assert!(normalize_candidate_host("acme .example").is_err());
+    }
+
+    #[test]
+    fn configured_policy_accepts_exactly_one_child_label() {
+        let policy = managed_policy();
+        for candidate in ["acme.communities.example", "Acme.Communities.Example."] {
+            let normalized = normalize_candidate_host(candidate).expect("candidate normalizes");
+            assert!(
+                validate_provisioning_host_policy(Some(&policy), candidate, &normalized).is_ok(),
+                "valid managed host rejected: {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn configured_policy_rejects_out_of_zone_multi_label_ip_port_and_reserved() {
+        let policy = managed_policy();
+        for candidate in [
+            "acme.other.example",
+            "nested.acme.communities.example",
+            "127.0.0.1",
+            "[::1]",
+            "acme.communities.example:443",
+            "acme.communities.example:8443",
+            "admin.communities.example",
+        ] {
+            let normalized = normalize_candidate_host(candidate).expect("valid authority");
+            assert!(
+                validate_provisioning_host_policy(Some(&policy), candidate, &normalized).is_err(),
+                "unsafe managed host accepted: {candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn unset_policy_preserves_generic_authority_behavior() {
+        for candidate in ["localhost:3000", "127.0.0.1", "tenant.anywhere.example"] {
+            let normalized = normalize_candidate_host(candidate).expect("legacy candidate");
+            assert!(
+                validate_provisioning_host_policy(None, candidate, &normalized).is_ok(),
+                "unset policy changed legacy authority behavior: {candidate}"
+            );
+        }
     }
 }
