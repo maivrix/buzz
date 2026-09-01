@@ -1,0 +1,414 @@
+name: Maivrix relay candidate
+
+# Builds an isolated Maivrix staging candidate. This workflow does not deploy,
+# update DNS, read production credentials, or promote an image to production.
+# The manual dispatch is accepted only for the protected default branch in the
+# maivrix/buzz repository, and only while the dispatch SHA is current main.
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: maivrix-relay-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
+
+env:
+  IMAGE_REPOSITORY: ghcr.io/maivrix/buzz-relay-staging
+  WORKFLOW_PATH: .github/workflows/maivrix-relay-candidate.yml
+
+jobs:
+  gate:
+    name: Bind protected main source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      image_tag: ${{ steps.identity.outputs.image_tag }}
+      source_sha: ${{ steps.identity.outputs.source_sha }}
+      workflow_blob_oid: ${{ steps.identity.outputs.workflow_blob_oid }}
+      workflow_sha: ${{ steps.identity.outputs.workflow_sha }}
+    steps:
+      - name: Require Maivrix protected main
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REPOSITORY" != "maivrix/buzz" ]; then
+            echo "::error::Candidate publication is restricted to maivrix/buzz"
+            exit 1
+          fi
+          if [ "$DISPATCH_REF" != "refs/heads/main" ]; then
+            echo "::error::Dispatch this workflow from main, not $DISPATCH_REF"
+            exit 1
+          fi
+          if [ "$REF_PROTECTED" != "true" ]; then
+            echo "::error::The main branch must be protected before candidate publication"
+            exit 1
+          fi
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The dispatch source is not an exact 40-character commit SHA"
+            exit 1
+          fi
+          if [[ ! "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::The workflow source is not an exact 40-character commit SHA"
+            exit 1
+          fi
+          if [ "$SOURCE_SHA" != "$WORKFLOW_SHA" ]; then
+            echo "::error::The workflow and candidate source must come from the same main commit"
+            exit 1
+          fi
+
+      - name: Checkout exact dispatch source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify current main and workflow identity
+        id: identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          SOURCE_SHA: ${{ github.sha }}
+          WORKFLOW_PATH: ${{ env.WORKFLOW_PATH }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          repository_payload=$(gh api "/repos/${REPOSITORY}")
+          default_branch=$(jq -r '.default_branch' <<<"$repository_payload")
+          if [ "$default_branch" != "main" ]; then
+            echo "::error::Expected main to be the repository default branch, found $default_branch"
+            exit 1
+          fi
+
+          CURRENT_MAIN_SHA=$(gh api "/repos/${REPOSITORY}/branches/main" --jq '.commit.sha')
+          if [[ ! "$CURRENT_MAIN_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::GitHub did not return an exact current main SHA"
+            exit 1
+          fi
+          if [ "$CURRENT_MAIN_SHA" != "$SOURCE_SHA" ]; then
+            echo "::error::Main advanced to $CURRENT_MAIN_SHA; dispatch a fresh candidate run"
+            exit 1
+          fi
+          if [ "$(git rev-parse HEAD)" != "$SOURCE_SHA" ]; then
+            echo "::error::Checked-out HEAD does not match the bound source SHA"
+            exit 1
+          fi
+
+          workflow_blob_oid=$(git rev-parse "${WORKFLOW_SHA}:${WORKFLOW_PATH}")
+          if [[ ! "$workflow_blob_oid" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Workflow blob identity is not an exact git object ID"
+            exit 1
+          fi
+          source_sha=$(printf '%s' "$SOURCE_SHA" | tr '[:upper:]' '[:lower:]')
+          image_tag="candidate-run-${GITHUB_RUN_ID}-attempt-${GITHUB_RUN_ATTEMPT}-sha-${source_sha}"
+          {
+            echo "source_sha=${source_sha}"
+            echo "workflow_sha=${WORKFLOW_SHA}"
+            echo "workflow_blob_oid=${workflow_blob_oid}"
+            echo "image_tag=${image_tag}"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Validate candidate workflow contract
+        run: >-
+          python3 scripts/maivrix_relay_candidate.py validate-workflow
+          --workflow .github/workflows/maivrix-relay-candidate.yml
+
+      - name: Run offline candidate contract tests
+        run: python3 scripts/test_maivrix_relay_candidate.py
+
+  build:
+    name: Build and attest linux/amd64 staging candidate
+    needs: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout bound source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ needs.gate.outputs.source_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Revalidate workflow contract
+        run: >-
+          python3 scripts/maivrix_relay_candidate.py validate-workflow
+          --workflow .github/workflows/maivrix-relay-candidate.yml
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
+        with:
+          buildkitd-config-inline: |
+            [worker.oci]
+              max-parallelism = 2
+
+      - name: Log in to Maivrix GHCR
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Require unused immutable run tag
+        env:
+          IMAGE_REF: ${{ env.IMAGE_REPOSITORY }}:${{ needs.gate.outputs.image_tag }}
+        run: |
+          set -euo pipefail
+          if docker buildx imagetools inspect "$IMAGE_REF" >/dev/null 2>&1; then
+            echo "::error::Candidate tag already exists and will not be overwritten: $IMAGE_REF"
+            exit 1
+          fi
+
+      - name: Build and push staging runtime
+        id: build
+        uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.IMAGE_REPOSITORY }}:${{ needs.gate.outputs.image_tag }}
+          build-args: |
+            BUZZ_SOURCE_SHA=${{ needs.gate.outputs.source_sha }}
+            BUZZ_BUILD_ID=github-actions:${{ github.run_id }}:${{ github.run_attempt }}
+            BUZZ_BUILD_URL=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/maivrix/buzz
+            org.opencontainers.image.revision=${{ needs.gate.outputs.source_sha }}
+            xyz.maivrix.buzz.candidate=staging-only
+
+      - name: Validate published digest
+        env:
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Build did not return an immutable sha256 image digest"
+            exit 1
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  compatibility:
+    name: Test upstream desktop-v0.5.20 against candidate
+    needs:
+      - gate
+      - build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      source_sha: ${{ steps.result.outputs.source_sha }}
+      status: ${{ steps.result.outputs.status }}
+    env:
+      UPSTREAM_DESKTOP_SHA: 95154bee4034ca7a40b33095c2ddbde8c9aa1614
+      UPSTREAM_DESKTOP_TAG: desktop-v0.5.20
+    steps:
+      - name: Checkout exact upstream desktop source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: block/buzz
+          ref: 95154bee4034ca7a40b33095c2ddbde8c9aa1614
+          path: upstream-desktop
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify upstream desktop tag binding
+        working-directory: upstream-desktop
+        run: |
+          set -euo pipefail
+          if [ "$(git rev-parse HEAD)" != "$UPSTREAM_DESKTOP_SHA" ]; then
+            echo "::error::Upstream checkout does not match the required desktop source"
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "refs/tags/${UPSTREAM_DESKTOP_TAG}"
+          tag_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          if [ "$tag_sha" != "$UPSTREAM_DESKTOP_SHA" ]; then
+            echo "::error::${UPSTREAM_DESKTOP_TAG} no longer resolves to the reviewed source"
+            exit 1
+          fi
+
+      - name: Log in to Maivrix GHCR for candidate pull
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Extract candidate relay binary by digest
+        env:
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Compatibility input is not an immutable image digest"
+            exit 1
+          fi
+          image_ref="${IMAGE_REPOSITORY}@${IMAGE_DIGEST}"
+          container_name="maivrix-candidate-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() { docker rm --force "$container_name" >/dev/null 2>&1 || true; }
+          trap cleanup EXIT
+          docker pull --platform linux/amd64 "$image_ref"
+          docker create --platform linux/amd64 --name "$container_name" "$image_ref" >/dev/null
+          mkdir -p candidate-bin
+          docker cp "$container_name:/usr/local/bin/buzz-relay" candidate-bin/buzz-relay
+          chmod 0755 candidate-bin/buzz-relay
+          file candidate-bin/buzz-relay
+          sha256sum candidate-bin/buzz-relay >candidate-bin/buzz-relay.sha256
+
+      - name: Install upstream desktop dependencies and Chromium
+        working-directory: upstream-desktop
+        run: |
+          set -euo pipefail
+          . ./bin/activate-hermit
+          pnpm install --frozen-lockfile
+          pnpm -C desktop exec playwright install --with-deps chromium
+
+      - name: Run upstream desktop release smoke with candidate relay
+        working-directory: upstream-desktop
+        env:
+          BUZZ_E2E_RELAY_BIN: ${{ github.workspace }}/candidate-bin/buzz-relay
+          BUZZ_RELEASE_SMOKE_ARTIFACT_DIR: ${{ github.workspace }}/compatibility-artifact
+        run: |
+          set -euo pipefail
+          . ./bin/activate-hermit
+          scripts/run-desktop-release-smoke.sh
+
+      - name: Record passed compatibility gate
+        id: result
+        run: |
+          {
+            echo "status=passed"
+            echo "source_sha=${UPSTREAM_DESKTOP_SHA}"
+          } >>"$GITHUB_OUTPUT"
+
+      - name: Upload compatibility evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: maivrix-relay-compatibility-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            candidate-bin/buzz-relay.sha256
+            compatibility-artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+  evidence:
+    name: Bind compatibility evidence and attest candidate
+    needs:
+      - gate
+      - build
+      - compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout bound source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ needs.gate.outputs.source_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Log in to Maivrix GHCR for attestation
+        uses: docker/login-action@650006c6eb7dba73a995cc03b0b2d7f5ca915bee # v4.2.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ github.token }}
+
+      - name: Create and validate candidate predicate
+        env:
+          COMPATIBILITY_SOURCE_SHA: ${{ needs.compatibility.outputs.source_sha }}
+          COMPATIBILITY_STATUS: ${{ needs.compatibility.outputs.status }}
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          WORKFLOW_SHA: ${{ needs.gate.outputs.workflow_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p candidate-artifact
+          python3 scripts/maivrix_relay_candidate.py create \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --repository "$GITHUB_REPOSITORY" \
+            --source-sha "$SOURCE_SHA" \
+            --workflow-sha "$WORKFLOW_SHA" \
+            --workflow-ref "$WORKFLOW_REF" \
+            --image-repository "$IMAGE_REPOSITORY" \
+            --image-tag "$IMAGE_TAG" \
+            --image-digest "$IMAGE_DIGEST" \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --run-url "https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}" \
+            --compatibility-status "$COMPATIBILITY_STATUS" \
+            --compatibility-source-sha "$COMPATIBILITY_SOURCE_SHA" \
+            --output candidate-artifact/candidate.json \
+            --checksum-output candidate-artifact/candidate.sha256
+          python3 scripts/maivrix_relay_candidate.py validate-candidate \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --candidate candidate-artifact/candidate.json
+          (cd candidate-artifact && sha256sum --check candidate.sha256)
+
+      - name: Attest candidate predicate
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE_REPOSITORY }}
+          subject-digest: ${{ needs.build.outputs.image_digest }}
+          predicate-type: https://maivrix.com/attestations/buzz-relay-candidate/v1
+          predicate-path: candidate-artifact/candidate.json
+          push-to-registry: true
+
+      - name: Upload candidate manifest
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: maivrix-relay-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: candidate-artifact/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Candidate summary
+        env:
+          IMAGE_DIGEST: ${{ needs.build.outputs.image_digest }}
+          IMAGE_TAG: ${{ needs.gate.outputs.image_tag }}
+          SOURCE_SHA: ${{ needs.gate.outputs.source_sha }}
+        run: |
+          {
+            echo "### Maivrix staging relay candidate"
+            echo
+            echo "**Source:** \`${SOURCE_SHA}\`"
+            echo "**Tag:** \`${IMAGE_REPOSITORY}:${IMAGE_TAG}\`"
+            echo "**Digest:** \`${IMAGE_REPOSITORY}@${IMAGE_DIGEST}\`"
+            echo "**Compatibility:** upstream \`desktop-v0.5.20\` release smoke passed"
+            echo
+            echo "This run built, published, and attested a staging-only candidate."
+            echo "It did not deploy the image or access production credentials."
+            echo "The artifact is immutable and provenanced; it is not yet claimed to be byte-for-byte reproducible."
+          } >>"$GITHUB_STEP_SUMMARY"
