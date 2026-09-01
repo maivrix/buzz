@@ -85,6 +85,20 @@ pub struct JoinPolicyConfig {
     pub version: String,
 }
 
+/// Optional hostname boundary for deployment-operator community provisioning.
+///
+/// When configured, the operator create and availability endpoints accept only
+/// one-label children of [`Self::host_suffix`] and reject any slug in
+/// [`Self::reserved_slugs`]. Leaving the policy unset preserves the generic
+/// self-hosted behavior, where operators may provision any valid authority.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommunityProvisioningPolicy {
+    /// Canonical lowercase DNS suffix without a leading dot or port.
+    pub host_suffix: String,
+    /// Canonical lowercase DNS labels that the operator control plane owns.
+    pub reserved_slugs: Vec<String>,
+}
+
 /// Optional KLIPY GIF-search integration owned by the relay operator.
 ///
 /// The API key deliberately stays private and its [`Debug`] implementation is
@@ -272,6 +286,13 @@ pub struct Config {
     /// skipped — a typo must not silently disable an operator.
     pub relay_operator_pubkeys: Vec<String>,
 
+    /// Optional suffix and reserved-slug boundary for community provisioning.
+    ///
+    /// Set with `BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX` and optionally
+    /// `BUZZ_COMMUNITY_PROVISIONING_RESERVED_SLUGS`. When absent, the legacy
+    /// generic-authority provisioning behavior remains unchanged.
+    pub community_provisioning_policy: Option<CommunityProvisioningPolicy>,
+
     /// Allow NIP-OA owner attestation for relay membership.
     ///
     /// When `true` and `require_relay_membership` is also `true`, agents
@@ -445,6 +466,88 @@ fn parse_operator_api_origin(raw: &str) -> Result<String, ConfigError> {
         ));
     }
     Ok(raw.trim_end_matches('/').to_string())
+}
+
+fn valid_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+}
+
+fn parse_community_provisioning_policy(
+    raw_suffix: Option<&str>,
+    raw_reserved_slugs: Option<&str>,
+) -> Result<Option<CommunityProvisioningPolicy>, ConfigError> {
+    let suffix = raw_suffix.map(str::trim).filter(|value| !value.is_empty());
+    let reserved_entries = raw_reserved_slugs
+        .into_iter()
+        .flat_map(|raw| raw.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+
+    let Some(suffix) = suffix else {
+        if reserved_entries.is_empty() {
+            return Ok(None);
+        }
+        return Err(ConfigError::InvalidValue(
+            "BUZZ_COMMUNITY_PROVISIONING_RESERVED_SLUGS requires \
+             BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX"
+                .to_string(),
+        ));
+    };
+
+    if suffix.len() > 253
+        || suffix.split('.').any(|label| !valid_dns_label(label))
+        || suffix.to_ascii_lowercase() != suffix
+    {
+        return Err(ConfigError::InvalidValue(
+            "BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX must be a canonical lowercase DNS \
+             name without a leading/trailing dot, wildcard, IP literal, or port"
+                .to_string(),
+        ));
+    }
+
+    let parsed = url::Url::parse(&format!("http://{suffix}/")).map_err(|_| {
+        ConfigError::InvalidValue(
+            "BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX must be a canonical lowercase DNS \
+             name without a leading/trailing dot, wildcard, IP literal, or port"
+                .to_string(),
+        )
+    })?;
+    if !matches!(parsed.host(), Some(url::Host::Domain(domain)) if domain == suffix)
+        || parsed.port().is_some()
+    {
+        return Err(ConfigError::InvalidValue(
+            "BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX must be a canonical lowercase DNS \
+             name without a leading/trailing dot, wildcard, IP literal, or port"
+                .to_string(),
+        ));
+    }
+
+    let mut reserved_slugs = Vec::new();
+    for entry in reserved_entries {
+        let slug = entry.to_ascii_lowercase();
+        if !valid_dns_label(&slug) {
+            return Err(ConfigError::InvalidValue(format!(
+                "BUZZ_COMMUNITY_PROVISIONING_RESERVED_SLUGS entry must be a single DNS \
+                 label: {entry:?}"
+            )));
+        }
+        if !reserved_slugs.contains(&slug) {
+            reserved_slugs.push(slug);
+        }
+    }
+    reserved_slugs.sort();
+
+    Ok(Some(CommunityProvisioningPolicy {
+        host_suffix: suffix.to_string(),
+        reserved_slugs,
+    }))
 }
 
 const DEFAULT_PUSH_GATEWAY_DELIVERY_URL: &str = "https://push.buzz.xyz/v1/deliveries/apns";
@@ -772,6 +875,31 @@ impl Config {
             }
             Err(_) => Vec::new(),
         };
+        let community_provisioning_host_suffix =
+            match std::env::var("BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX") {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::InvalidValue(
+                        "BUZZ_COMMUNITY_PROVISIONING_HOST_SUFFIX must be valid Unicode".to_string(),
+                    ));
+                }
+            };
+        let community_provisioning_reserved_slugs =
+            match std::env::var("BUZZ_COMMUNITY_PROVISIONING_RESERVED_SLUGS") {
+                Ok(value) => Some(value),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(std::env::VarError::NotUnicode(_)) => {
+                    return Err(ConfigError::InvalidValue(
+                        "BUZZ_COMMUNITY_PROVISIONING_RESERVED_SLUGS must be valid Unicode"
+                            .to_string(),
+                    ));
+                }
+            };
+        let community_provisioning_policy = parse_community_provisioning_policy(
+            community_provisioning_host_suffix.as_deref(),
+            community_provisioning_reserved_slugs.as_deref(),
+        )?;
         if !relay_operator_pubkeys.is_empty() && relay_operator_api_origin.is_none() {
             // Do NOT fail closed at boot: RELAY_OPERATOR_PUBKEYS is the shared
             // allowlist for BOTH the community-provisioning endpoints and the
@@ -1232,6 +1360,7 @@ impl Config {
             relay_owner_pubkey,
             relay_operator_api_origin,
             relay_operator_pubkeys,
+            community_provisioning_policy,
             allow_nip_oa_auth,
             klipy,
             media,
@@ -1362,6 +1491,10 @@ mod tests {
         assert!(
             config.relay_operator_pubkeys.is_empty(),
             "relay_operator_pubkeys should default empty (provisioning disabled)"
+        );
+        assert!(
+            config.community_provisioning_policy.is_none(),
+            "community hostname policy should be opt-in"
         );
         assert!(
             !config.allow_nip_oa_auth,
@@ -2171,6 +2304,48 @@ mod tests {
             result,
             Err(ConfigError::InvalidValue(ref msg)) if msg.contains("must be an http(s) origin")
         ));
+    }
+
+    #[test]
+    fn community_provisioning_policy_parses_and_deduplicates_reserved_slugs() {
+        let policy = parse_community_provisioning_policy(
+            Some("communities.example"),
+            Some(" Status,admin,status, HUB "),
+        )
+        .expect("valid policy")
+        .expect("configured policy");
+
+        assert_eq!(policy.host_suffix, "communities.example");
+        assert_eq!(policy.reserved_slugs, ["admin", "hub", "status"]);
+    }
+
+    #[test]
+    fn community_provisioning_policy_rejects_unsafe_suffixes() {
+        for suffix in [
+            "Communities.Example",
+            ".communities.example",
+            "communities.example.",
+            "*.communities.example",
+            "127.0.0.1",
+            "communities.example:8443",
+        ] {
+            assert!(
+                parse_community_provisioning_policy(Some(suffix), None).is_err(),
+                "unsafe suffix must fail: {suffix}"
+            );
+        }
+    }
+
+    #[test]
+    fn reserved_community_slugs_require_suffix_and_single_labels() {
+        assert!(parse_community_provisioning_policy(None, Some("admin")).is_err());
+        for slugs in ["foo.bar", "-admin", "admin-", "foo_bar"] {
+            assert!(
+                parse_community_provisioning_policy(Some("communities.example"), Some(slugs))
+                    .is_err(),
+                "invalid reserved slug must fail: {slugs}"
+            );
+        }
     }
 
     #[test]

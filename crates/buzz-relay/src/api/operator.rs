@@ -18,7 +18,8 @@ use uuid::Uuid;
 use buzz_core::{CommunityId, TenantContext};
 
 use crate::handlers::community_provisioning::{
-    normalize_candidate_host, validate_pubkey_hex, ProvisionCommunityRequest,
+    normalize_candidate_host, validate_provisioning_host_policy, validate_pubkey_hex,
+    ProvisionCommunityRequest,
 };
 use crate::state::AppState;
 
@@ -487,6 +488,12 @@ pub async fn community_availability(
 
     let normalized_host = normalize_candidate_host(&query.host)
         .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
+    validate_provisioning_host_policy(
+        state.config.community_provisioning_policy.as_ref(),
+        &query.host,
+        &normalized_host,
+    )
+    .map_err(|msg| api_error(StatusCode::BAD_REQUEST, &msg))?;
     let existing = state
         .db
         .lookup_community_by_host_for_management(&normalized_host)
@@ -573,7 +580,11 @@ mod tests {
         format!("Nostr {encoded}")
     }
 
-    async fn operator_test_state(operator_keys: &[Keys]) -> Option<Arc<AppState>> {
+    async fn operator_test_state_with_policy(
+        operator_keys: &[Keys],
+        policy: Option<crate::config::CommunityProvisioningPolicy>,
+        connect_database: bool,
+    ) -> Option<Arc<AppState>> {
         let mut config = crate::config::Config::from_env().ok()?;
         config.database_url = TEST_DB_URL.to_string();
         config.redis_url = "redis://127.0.0.1:1".to_string();
@@ -583,9 +594,14 @@ mod tests {
             .iter()
             .map(|keys| keys.public_key().to_hex())
             .collect();
+        config.community_provisioning_policy = policy;
         config.require_relay_membership = true;
 
-        let pool = sqlx::PgPool::connect(TEST_DB_URL).await.ok()?;
+        let pool = if connect_database {
+            sqlx::PgPool::connect(TEST_DB_URL).await.ok()?
+        } else {
+            sqlx::PgPool::connect_lazy(TEST_DB_URL).ok()?
+        };
         let db = buzz_db::Db::from_pool(pool.clone());
 
         let redis_pool = deadpool_redis::Config::from_url(&config.redis_url)
@@ -618,6 +634,10 @@ mod tests {
         );
         state.nip98_replay = Arc::new(AlwaysFreshReplayGuard);
         Some(Arc::new(state))
+    }
+
+    async fn operator_test_state(operator_keys: &[Keys]) -> Option<Arc<AppState>> {
+        operator_test_state_with_policy(operator_keys, None, true).await
     }
 
     async fn read_json(response: axum::response::Response) -> Value {
@@ -804,6 +824,53 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let json = read_json(response).await;
         assert_eq!(json.get("available").and_then(Value::as_bool), Some(true));
+    }
+
+    #[tokio::test]
+    async fn managed_hostname_policy_rejects_create_and_availability_before_persistence() {
+        let operator = Keys::generate();
+        let owner = Keys::generate();
+        let unique = Uuid::new_v4().simple().to_string();
+        let suffix = format!("managed-{unique}.example");
+        let policy = crate::config::CommunityProvisioningPolicy {
+            host_suffix: suffix.clone(),
+            reserved_slugs: vec!["admin".to_string()],
+        };
+        // A lazy pool deliberately has no reachable database behind it. Every
+        // expected 400 therefore also proves the endpoint returned before its
+        // first persistence lookup/mutation.
+        let state =
+            operator_test_state_with_policy(std::slice::from_ref(&operator), Some(policy), false)
+                .await
+                .expect("construct infrastructure-free operator test state");
+        let rejected = [
+            format!("acme.other-{unique}.example"),
+            format!("nested.acme.{suffix}"),
+            "127.0.0.1".to_string(),
+            format!("acme.{suffix}:8443"),
+            format!("admin.{suffix}"),
+        ];
+
+        for host in rejected {
+            let create = provision_community(Arc::clone(&state), &operator, &host, &owner).await;
+            assert_eq!(
+                create.status(),
+                StatusCode::BAD_REQUEST,
+                "create should reject {host}"
+            );
+
+            let query = url::form_urlencoded::Serializer::new(String::new())
+                .append_pair("host", &host)
+                .finish();
+            let path = format!("/operator/communities/availability?{query}");
+            let availability =
+                signed_operator_request(Arc::clone(&state), &operator, "GET", &path, None).await;
+            assert_eq!(
+                availability.status(),
+                StatusCode::BAD_REQUEST,
+                "availability should reject {host}"
+            );
+        }
     }
 
     #[tokio::test]
