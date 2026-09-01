@@ -699,7 +699,7 @@ mod tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        assert_eq!(migrations.len(), 42);
+        assert_eq!(migrations.len(), 43);
         assert_eq!(migrations[0].version, 1);
         assert_eq!(&*migrations[0].description, "initial schema");
         assert!(migrations[0]
@@ -1261,6 +1261,21 @@ mod tests {
         assert!(authorization_foundation.contains("CREATE TABLE authorization_events"));
         assert!(authorization_foundation.contains("CREATE TABLE protected_object_authority"));
         assert!(authorization_foundation.contains("CREATE TABLE authorization_admission_results"));
+
+        // Migration 0043 closes the gap between the application's append-only
+        // write path and the database's actual permissions. It must reuse the
+        // generic 0041 guards rather than changing checksum-frozen migration
+        // 0039 or creating a second, drifting rejection implementation.
+        assert_eq!(migrations[42].version, 43);
+        let operator_audit_immutability = migrations[42].sql.as_str();
+        assert!(
+            operator_audit_immutability.contains("BEFORE UPDATE OR DELETE ON relay_operator_audit")
+        );
+        assert!(operator_audit_immutability.contains("nip_fi_reject_row_mutation_v1()"));
+        assert!(operator_audit_immutability.contains("BEFORE TRUNCATE ON relay_operator_audit"));
+        assert!(operator_audit_immutability.contains("nip_fi_reject_truncate_v1()"));
+        assert!(desired_schema.contains("CREATE TRIGGER relay_operator_audit_immutable"));
+        assert!(desired_schema.contains("CREATE TRIGGER relay_operator_audit_no_truncate"));
 
         // The consolidated desired-state exclusion function must byte-match
         // migration 0042's CREATE OR REPLACE body, or a future schema
@@ -2111,13 +2126,13 @@ mod tests {
     ///
     /// This bootstraps one probe database from `schema.sql` **through the real
     /// `bin/pgschema apply` binary** — the exact path CI (`ci.yml`) and both
-    /// test-relay launchers take — and migrates another through 1–38, then
+    /// test-relay launchers take — and migrates another through 1–43, then
     /// asserts the three admin tables have identical column definitions (name,
-    /// type, nullability, default) and identical index shapes, including each
-    /// key's catalog sort/null options (`pg_index.indoption`). Columns are keyed
-    /// by name, not ordinal, because migrations append via `ALTER TABLE` while
-    /// `schema.sql` declares them inline — positions legitimately differ, shapes
-    /// must not.
+    /// type, nullability, default), index shapes (including each key's catalog
+    /// sort/null options in `pg_index.indoption`), and trigger definitions.
+    /// Columns are keyed by name, not ordinal, because migrations append via
+    /// `ALTER TABLE` while `schema.sql` declares them inline — positions
+    /// legitimately differ, shapes must not.
     ///
     /// Driving the real binary is load-bearing: `pgschema` 1.7.4 discards
     /// per-key `NULLS FIRST`/`NULLS LAST` when it re-emits an index, so a naive
@@ -2173,6 +2188,21 @@ mod tests {
             .fetch_all(pool)
             .await
             .expect("read index shapes")
+        }
+
+        async fn trigger_shapes(pool: &PgPool, table: &str) -> Vec<(String, String)> {
+            sqlx::query_as(
+                "SELECT t.tgname, pg_get_triggerdef(t.oid) \
+                 FROM pg_trigger t \
+                 JOIN pg_class c ON c.oid = t.tgrelid \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname = 'public' AND c.relname = $1 AND NOT t.tgisinternal \
+                 ORDER BY t.tgname",
+            )
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .expect("read trigger shapes")
         }
 
         let base_url = std::env::var("BUZZ_TEST_DATABASE_URL")
@@ -2246,9 +2276,9 @@ mod tests {
             .await
             .expect("connect migrated probe database");
         MIGRATOR
-            .run_to(39, &migrated)
+            .run_to(43, &migrated)
             .await
-            .expect("apply migrations 1-39");
+            .expect("apply migrations 1-43");
 
         for table in [
             "relay_admin_actions",
@@ -2269,6 +2299,12 @@ mod tests {
                  migration uses a construct pgschema cannot represent (e.g. NULLS FIRST), the \
                  migration and schema.sql must both use a representable shape."
             );
+            assert_eq!(
+                trigger_shapes(&desired, table).await,
+                trigger_shapes(&migrated, table).await,
+                "trigger-shape parity mismatch for {table}: schema.sql desired state has drifted \
+                 from the additive migrations"
+            );
         }
 
         desired.close().await;
@@ -2281,6 +2317,81 @@ mod tests {
             .await
             .expect("drop probe database");
         }
+    }
+
+    /// Migration 0043 must make the relay-operator audit trail append-only at
+    /// the database seam, not merely by convention in Rust. A valid audit row
+    /// remains insertable, while every ordinary mutation class is rejected by
+    /// PostgreSQL and the original row survives each failed statement.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn relay_operator_audit_is_database_enforced_append_only() {
+        fn assert_check_violation(error: &sqlx::Error, operation: &str) {
+            assert!(
+                error
+                    .as_database_error()
+                    .map(|db_error| db_error.code().as_deref() == Some("23514"))
+                    .unwrap_or(false),
+                "{operation} must fail with check_violation (23514), got: {error}"
+            );
+        }
+
+        async fn assert_row_survives(pool: &PgPool, id: uuid::Uuid) {
+            let row: (String, Option<String>, Option<String>) = sqlx::query_as(
+                "SELECT op, prev_role, new_role FROM relay_operator_audit WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .expect("immutable audit row must survive rejected mutation");
+            assert_eq!(
+                row,
+                ("grant".to_owned(), None, Some("moderator".to_owned()))
+            );
+        }
+
+        let pool = connect_test_pool().await;
+        reset_public_schema(&pool).await;
+        MIGRATOR
+            .run_to(43, &pool)
+            .await
+            .expect("apply migrations 1-43");
+
+        let id: uuid::Uuid = sqlx::query_scalar(
+            "INSERT INTO relay_operator_audit \
+             (actor_pubkey, target_pubkey, op, prev_role, new_role) \
+             VALUES ($1, $2, 'grant', NULL, 'moderator') RETURNING id",
+        )
+        .bind(vec![0x43_u8; 32])
+        .bind(vec![0x44_u8; 32])
+        .fetch_one(&pool)
+        .await
+        .expect("ordinary audit INSERT must remain allowed");
+        assert_row_survives(&pool, id).await;
+
+        let update_error =
+            sqlx::query("UPDATE relay_operator_audit SET new_role = 'operator' WHERE id = $1")
+                .bind(id)
+                .execute(&pool)
+                .await
+                .expect_err("audit UPDATE must be rejected");
+        assert_check_violation(&update_error, "audit UPDATE");
+        assert_row_survives(&pool, id).await;
+
+        let delete_error = sqlx::query("DELETE FROM relay_operator_audit WHERE id = $1")
+            .bind(id)
+            .execute(&pool)
+            .await
+            .expect_err("audit DELETE must be rejected");
+        assert_check_violation(&delete_error, "audit DELETE");
+        assert_row_survives(&pool, id).await;
+
+        let truncate_error = sqlx::query("TRUNCATE relay_operator_audit")
+            .execute(&pool)
+            .await
+            .expect_err("audit TRUNCATE must be rejected");
+        assert_check_violation(&truncate_error, "audit TRUNCATE");
+        assert_row_survives(&pool, id).await;
     }
 
     #[tokio::test]

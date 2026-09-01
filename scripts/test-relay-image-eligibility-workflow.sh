@@ -29,6 +29,35 @@ require_literal '- "deploy/charts/buzz/Chart.yaml"'
 require_literal '- "scripts/create-deployment-eligibility-predicate.jq"'
 require_literal '- "scripts/select-qualified-ci-run.jq"'
 require_literal '- "scripts/test-relay-image-eligibility-workflow.sh"'
+require_literal "format('ghcr.io/{0}/buzz', github.repository_owner)"
+require_literal "format('ghcr.io/{0}/buzz-push-gateway', github.repository_owner)"
+# These are intentionally literal GitHub Actions and runner-shell expressions.
+# shellcheck disable=SC2016
+require_literal 'images: ${{ env.PUSH_GATEWAY_IMAGE }}'
+# shellcheck disable=SC2016
+require_literal 'subject-name: ${{ env.PUSH_GATEWAY_IMAGE }}'
+# shellcheck disable=SC2016
+require_literal '--repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/docker.yml'
+
+pr_safe_cache_exports=$(grep -Fc "github.event_name != 'pull_request' && format('type=registry" "$workflow")
+[[ "$pr_safe_cache_exports" -eq 2 ]] || {
+  echo "relay and push-gateway registry cache exports must both be disabled on pull requests" >&2
+  exit 1
+}
+
+for forbidden in \
+  'images: ghcr.io/block/buzz-push-gateway' \
+  'name=ghcr.io/block/buzz-push-gateway' \
+  'ref=ghcr.io/block/buzz-push-gateway' \
+  'subject-name: ghcr.io/block/buzz-push-gateway' \
+  'ghcr.io/block/buzz-push-gateway@sha256:' \
+  '--owner block' \
+  '--repo block/buzz'; do
+  if grep -Fq -- "$forbidden" "$workflow"; then
+    echo "relay image workflow contains a fork-unsafe registry or verification reference: $forbidden" >&2
+    exit 1
+  fi
+done
 
 if grep -Fq "buzz-staging-dev" "$workflow"; then
   echo "canonical relay image workflow references the preview-only image package" >&2
