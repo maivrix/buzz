@@ -1878,8 +1878,9 @@ INSERT INTO _operator_global_tables (table_name, reason) VALUES
 -- deployment-wide root of trust and its mutations overwrite/remove in place;
 -- this append-only trail records who granted, elevated, or revoked whom, and
 -- when, so privilege changes are as auditable as the enforcement actions those
--- principals perform. Written only inside the upsert/delete transactions; no
--- UPDATE/DELETE path.
+-- principals perform. Application writers only INSERT inside the roster
+-- mutation transactions; database triggers below reject UPDATE, DELETE, and
+-- TRUNCATE so ordinary SQL cannot rewrite or erase the history.
 
 CREATE TABLE relay_operator_audit (
     id            UUID NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -2359,6 +2360,17 @@ BEGIN
         USING ERRCODE = 'check_violation';
 END;
 $$ LANGUAGE plpgsql;
+
+-- relay_operator_audit predates the generic immutable-ledger functions above.
+-- Migration 0043 attaches these same guards additively on brownfield databases;
+-- desired-state bootstraps declare them here after the functions they invoke.
+CREATE TRIGGER relay_operator_audit_immutable
+    BEFORE UPDATE OR DELETE ON relay_operator_audit
+    FOR EACH ROW EXECUTE FUNCTION nip_fi_reject_row_mutation_v1();
+
+CREATE TRIGGER relay_operator_audit_no_truncate
+    BEFORE TRUNCATE ON relay_operator_audit
+    FOR EACH STATEMENT EXECUTE FUNCTION nip_fi_reject_truncate_v1();
 
 -- Every binding/selector path derives the same domain-scoped coordinates and
 -- takes their signed BIGINT advisory keys in numeric order. Typed transaction
